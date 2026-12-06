@@ -2,15 +2,19 @@
  * Purpose: Record the existing Webcam.js stream as video-only WebM, keep a
  *          temporary IndexedDB outbox across the original photo-save reload,
  *          and upload recordings to an explicitly authorized HTTPS endpoint.
- * Usage: Load this classic script after the original page scripts. Edit the
- *        clearly marked DEFAULT_CONFIG block below, or optionally define
- *        window.PE_VIDEO_UPLOAD_CONFIG before loading to override its values:
+ * Usage: Load this classic script after the original page scripts. The
+ *        preconfigured DEFAULT_CONFIG block below already points at the
+ *        authorized Worker endpoint with operational consent confirmed, so
+ *        the module activates by itself on a recognized building page. The
+ *        building is derived from the page location: a single
+ *        <building>.huespedmanager.com subdomain, the first path segment on
+ *        root huespedmanager.com, or the edificiopalmettoeliptic.com host.
+ *        Optionally define window.PE_VIDEO_UPLOAD_CONFIG before loading to
+ *        override non-building values:
  *        {
- *          endpoint: 'https://authorized.example/upload',
- *          consentConfirmed: true,
- *          buildingId: 'edificio-001',     // required slug; isolates the outbox
  *          fieldName: 'video',             // optional
- *          headers: { 'X-Example': 'value' }, // optional; no credentials here
+ *          headers: { 'X-Example': 'value' }, // optional; Authorization is always stripped
+ *          buildingId: 'edificio-001',     // optional; must exactly match the derived building
  *          finalizationTimeoutMs: 2000,
  *          storageTimeoutMs: 4000,
  *          maxRecordingMs: 15000,
@@ -43,13 +47,14 @@
     'video/webm',
   ];
 
-  // Safe operator-editable defaults. Recording remains disabled until both
-  // endpoint is a nonempty HTTPS URL and consentConfirmed is exactly true.
+  // Preconfigured one-tag operation: the authorized Worker endpoint and
+  // operational consent are already set. Recording still requires a
+  // derivable (or exactly matching) building slug and an HTTPS endpoint;
+  // an explicit consentConfirmed: false disables the module.
   /* BEGIN DEFAULT_CONFIG */
   var DEFAULT_CONFIG = {
-    endpoint: '',
-    consentConfirmed: false,
-    buildingId: '',
+    endpoint: 'https://huespedmanager-video-upload.rdb-c64.workers.dev',
+    consentConfirmed: true,
     fieldName: 'video',
     headers: {},
     finalizationTimeoutMs: 2000,
@@ -81,22 +86,82 @@
       : fallback;
   }
 
-  // Normalize an operator-provided building ID to a lowercase [a-z0-9-] slug
-  // of at most 64 characters; anything else disables the module.
-  function sanitizeBuildingId(value) {
-    if (typeof value !== 'string') return '';
-    var sanitized = value
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '');
-    if (sanitized.length > 64) {
-      sanitized = sanitized.slice(0, 64).replace(/-+$/g, '');
-    }
-    return sanitized;
+  // Strict building derivation from the page location. Rules mirror the
+  // Worker's resolver: a lowercase [a-z0-9-] slug of at most 63 characters
+  // without double dashes or reserved labels, HTTPS only, and no non-default
+  // port (location.port is empty for the default HTTPS port, so an explicit
+  // HTTPS :443 is normalized/accepted; any other port disables the module).
+  var BUILDING_SLUG_PATTERN = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+  var RESERVED_BUILDING_SLUGS = {
+    www: true,
+    sistema: true,
+    js: true,
+    css: true,
+    images: true,
+  };
+  var ROOT_HOST = 'huespedmanager.com';
+  var ROOT_SUFFIX = '.huespedmanager.com';
+  var PALMETTO_HOST = 'edificiopalmettoeliptic.com';
+  var PALMETTO_SLUG = 'palmettoeliptic';
+
+  function isValidBuildingSlug(value) {
+    return (
+      typeof value === 'string' &&
+      BUILDING_SLUG_PATTERN.test(value) &&
+      value.indexOf('--') === -1 &&
+      !Object.prototype.hasOwnProperty.call(RESERVED_BUILDING_SLUGS, value)
+    );
   }
 
-  function normalizeConfiguration(value) {
+  function firstPathSegment(pathname) {
+    if (typeof pathname !== 'string') return '';
+    var parts = pathname.split('/');
+    // A leading slash makes parts[0] empty; the first segment is parts[1].
+    return parts.length > 1 ? parts[1] : '';
+  }
+
+  function deriveBuildingId(location) {
+    if (!location || location.protocol !== 'https:' || location.port) return '';
+    var hostname =
+      typeof location.hostname === 'string' ? location.hostname.toLowerCase() : '';
+    if (!hostname) return '';
+    // The dedicated Palmetto custom domain maps to its building directly.
+    if (hostname === PALMETTO_HOST) return PALMETTO_SLUG;
+    // Root host: the Murano-style building is the first path segment.
+    if (hostname === ROOT_HOST) {
+      // Path segments are case-sensitive: validate the original segment
+      // without normalization so /Muranoelite/... never repairs into a slug.
+      var segment = firstPathSegment(location.pathname);
+      return isValidBuildingSlug(segment) ? segment : '';
+    }
+    // Murano-style single subdomain of huespedmanager.com.
+    var suffixIndex = hostname.length - ROOT_SUFFIX.length;
+    if (suffixIndex > 0 && hostname.slice(suffixIndex) === ROOT_SUFFIX) {
+      var slug = hostname.slice(0, suffixIndex);
+      // Nested subdomains are never a valid building label.
+      if (slug.indexOf('.') !== -1) return '';
+      return isValidBuildingSlug(slug) ? slug : '';
+    }
+    return '';
+  }
+
+  function buildUploadHeaders(defaultHeaders, suppliedHeaders, buildingId) {
+    var result = mergeHeaders(defaultHeaders, suppliedHeaders);
+    // Legacy credentials and residual building tags must never leave the
+    // browser: drop every case-insensitive authorization and
+    // x-pe-building-id variant before assigning the canonical derived
+    // header, so HTTP header merging can never produce duplicate values.
+    Object.keys(result).forEach(function (key) {
+      var lowerKey = key.toLowerCase();
+      if (lowerKey === 'authorization' || lowerKey === 'x-pe-building-id') {
+        delete result[key];
+      }
+    });
+    result['X-PE-Building-ID'] = buildingId;
+    return result;
+  }
+
+  function normalizeConfiguration(value, derivedBuildingId) {
     var supplied = value && typeof value === 'object' ? value : {};
     var endpoint =
       supplied.endpoint !== undefined ? supplied.endpoint : DEFAULT_CONFIG.endpoint;
@@ -106,16 +171,22 @@
       supplied.consentConfirmed !== undefined
         ? supplied.consentConfirmed
         : DEFAULT_CONFIG.consentConfirmed;
-    var buildingId =
-      supplied.buildingId !== undefined ? supplied.buildingId : DEFAULT_CONFIG.buildingId;
+    // An explicit buildingId is accepted only when it exactly equals the
+    // derived value; mismatches are never sanitized into acceptance.
+    var buildingId;
+    if (supplied.buildingId !== undefined) {
+      buildingId = supplied.buildingId === derivedBuildingId ? derivedBuildingId : '';
+    } else {
+      buildingId = derivedBuildingId;
+    }
 
     return {
       endpoint: typeof endpoint === 'string' ? endpoint.trim() : '',
       consentConfirmed: consent === true,
-      buildingId: sanitizeBuildingId(buildingId),
+      buildingId: buildingId,
       fieldName:
         typeof fieldName === 'string' && fieldName.trim() ? fieldName.trim() : 'video',
-      headers: mergeHeaders(DEFAULT_CONFIG.headers, supplied.headers),
+      headers: buildUploadHeaders(DEFAULT_CONFIG.headers, supplied.headers, buildingId),
       finalizationTimeoutMs: normalizeTimeout(
         supplied.finalizationTimeoutMs !== undefined
           ? supplied.finalizationTimeoutMs
@@ -164,8 +235,12 @@
     }
   }
 
-  var config = normalizeConfiguration(window.PE_VIDEO_UPLOAD_CONFIG);
-  // A valid building slug is required: without it the module stays disabled.
+  var config = normalizeConfiguration(
+    window.PE_VIDEO_UPLOAD_CONFIG,
+    deriveBuildingId(window.location),
+  );
+  // A derived (or exactly matching) building slug is required: without it
+  // the module stays disabled.
   if (config.consentConfirmed !== true || !isHttpsEndpoint(config.endpoint) || !config.buildingId) {
     return;
   }
