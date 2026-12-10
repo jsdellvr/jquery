@@ -19,7 +19,7 @@
  *          finalizationTimeoutMs: 2000,
  *          storageTimeoutMs: 4000,
  *          maxRecordingMs: 15000,
- *          maxVideoBytes: 15000000,
+ *          maxVideoBytes: 25000000,
  *          uploadTimeoutMs: 30000,
  *          outboxTtlMs: 86400000
  *        }
@@ -49,12 +49,15 @@
   var MAX_TIMEOUT_MS = 10000;
   var DEFAULT_STORAGE_TIMEOUT_MS = 4000;
   var DEFAULT_MAX_RECORDING_MS = 15000;
-  var DEFAULT_MAX_VIDEO_BYTES = 15000000;
+  var DEFAULT_MAX_VIDEO_BYTES = 25000000;
   var DEFAULT_UPLOAD_TIMEOUT_MS = 30000;
   var DEFAULT_OUTBOX_TTL_MS = 86400000;
   var MAX_UPLOAD_ATTEMPTS = 5;
   var INITIALIZED_PROPERTY = '__peVideoUploadV2Initialized';
   var WRAPPER_PROPERTY = '__peVideoUploadV2Wrapper';
+  var PREVIEW_WRAPPER_PROPERTY = '__peVideoUploadV2PreviewWrapper';
+  var PHOTO_WIDTH = 1920;
+  var PHOTO_HEIGHT = 1080;
   var MIME_CANDIDATES = [
     'video/webm;codecs=vp9',
     'video/webm;codecs=vp8',
@@ -256,6 +259,7 @@
   video[INITIALIZED_PROPERTY] = true;
 
   var activeRecord = null;
+  var streamPreparations = new WeakMap();
   var savePending = false;
   var databasePromise = null;
   var uploadsInFlight = Object.create(null);
@@ -326,7 +330,124 @@
     record.durationTimer = null;
   }
 
+  function finitePositive(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0;
+  }
+
+  function nativeWideTarget(capabilities) {
+    var maxWidth = capabilities && capabilities.width && capabilities.width.max;
+    var maxHeight = capabilities && capabilities.height && capabilities.height.max;
+    if (!finitePositive(maxWidth) || !finitePositive(maxHeight)) return null;
+    var width = Math.min(maxWidth, maxHeight * 16 / 9);
+    return {
+      width: Math.round(width),
+      height: Math.round(width * 9 / 16)
+    };
+  }
+
+  function isWideSettings(settings) {
+    if (!settings || !finitePositive(settings.width) || !finitePositive(settings.height)) return false;
+    return Math.abs(settings.width / settings.height - 16 / 9) <= 0.01;
+  }
+
+  function restoreTrackSettings(track, settings) {
+    if (!settings) return Promise.resolve(null);
+    var previous = {};
+    if (finitePositive(settings.width)) previous.width = { exact: settings.width };
+    if (finitePositive(settings.height)) previous.height = { exact: settings.height };
+    var aspectRatio = finitePositive(settings.aspectRatio)
+      ? settings.aspectRatio
+      : (isWideSettings(settings) ? settings.width / settings.height : null);
+    if (finitePositive(aspectRatio)) previous.aspectRatio = { exact: aspectRatio };
+    if (finitePositive(settings.frameRate)) previous.frameRate = { exact: settings.frameRate };
+    try {
+      return Promise.resolve(track.applyConstraints(previous)).catch(function () { return null; });
+    } catch (error) {
+      return Promise.resolve(null);
+    }
+  }
+
+  function prepareTrack(track) {
+    var capabilities;
+    var previous;
+    try {
+      capabilities = track.getCapabilities();
+      previous = track.getSettings();
+    } catch (error) {
+      return Promise.resolve(null);
+    }
+    var target = nativeWideTarget(capabilities);
+    if (!target) return Promise.resolve(null);
+    var requested = {
+      width: { ideal: target.width },
+      height: { ideal: target.height },
+      aspectRatio: { exact: 16 / 9 },
+      frameRate: { ideal: 30 }
+    };
+    var applied;
+    try {
+      applied = track.applyConstraints(requested);
+    } catch (error) {
+      return Promise.resolve(null);
+    }
+    return Promise.resolve(applied).then(function () {
+      var actual;
+      try {
+        actual = track.getSettings();
+      } catch (error) {
+        return restoreTrackSettings(track, previous);
+      }
+      if (isWideSettings(actual)) return null;
+      return restoreTrackSettings(track, previous);
+    }).catch(function () { return null; });
+  }
+
+  function preparationForStream(stream) {
+    var cached = streamPreparations.get(stream);
+    if (cached) return cached;
+    var track;
+    try {
+      if (typeof stream.getVideoTracks !== 'function') return null;
+      var tracks = stream.getVideoTracks();
+      track = tracks && tracks[0];
+    } catch (error) {
+      return null;
+    }
+    if (!track || typeof track.getCapabilities !== 'function' ||
+        typeof track.getSettings !== 'function' || typeof track.applyConstraints !== 'function') {
+      return null;
+    }
+    var preparation = { pending: true, queued: false, promise: null };
+    streamPreparations.set(stream, preparation);
+    preparation.promise = prepareTrack(track).then(function () {
+      preparation.pending = false;
+    }, function () {
+      preparation.pending = false;
+    });
+    return preparation;
+  }
+
   function startRecording(stream) {
+    if (!stream || activeRecord) return;
+    var preparation = preparationForStream(stream);
+    if (!preparation) {
+      startRecordingWithStream(stream);
+      return;
+    }
+    if (preparation.pending) {
+      if (!preparation.queued) {
+        preparation.queued = true;
+        preparation.promise.then(function () {
+          preparation.queued = false;
+          if (video.srcObject === stream) startRecording(stream);
+        });
+      }
+      return;
+    }
+    if (video.srcObject === stream) startRecordingWithStream(stream);
+  }
+
+  function startRecordingWithStream(stream) {
     if (!stream || activeRecord) return;
     var Recorder = w.MediaRecorder;
     if (typeof Recorder !== 'function' || typeof stream.getVideoTracks !== 'function') return;
@@ -981,6 +1102,45 @@
     };
   }
 
+  function normalizePhotoCanvas() {
+    var canvas = d.getElementById('cam_congelada');
+    if (!canvas || canvas.width <= PHOTO_WIDTH || canvas.height <= PHOTO_HEIGHT) return;
+    if (Math.abs(canvas.width / canvas.height - 16 / 9) > 0.01) return;
+    if (typeof d.createElement !== 'function') return;
+    var temporary = d.createElement('canvas');
+    temporary.width = PHOTO_WIDTH;
+    temporary.height = PHOTO_HEIGHT;
+    var temporaryContext = temporary.getContext('2d');
+    if (!temporaryContext) return;
+    temporaryContext.drawImage(
+      canvas,
+      0, 0, canvas.width, canvas.height,
+      0, 0, PHOTO_WIDTH, PHOTO_HEIGHT
+    );
+    var context = canvas.getContext('2d');
+    if (!context) return;
+    // Preserve the existing save_photo/PHP path: only the frozen canvas is
+    // resized before its original toBlob/compression logic runs. The context
+    // and temporary copy are validated before this destructive resize.
+    canvas.width = PHOTO_WIDTH;
+    canvas.height = PHOTO_HEIGHT;
+    context.drawImage(temporary, 0, 0);
+  }
+
+  function installPreviewWrapper() {
+    if (typeof w.preview_snapshot !== 'function' || w.preview_snapshot[PREVIEW_WRAPPER_PROPERTY]) return;
+    var originalPreview = w.preview_snapshot;
+    function wrappedPreviewSnapshot() {
+      var result = originalPreview.apply(this, arguments);
+      try {
+        normalizePhotoCanvas();
+      } catch (error) {}
+      return result;
+    }
+    wrappedPreviewSnapshot[PREVIEW_WRAPPER_PROPERTY] = true;
+    w.preview_snapshot = wrappedPreviewSnapshot;
+  }
+
   function installSaveWrapper() {
     if (typeof w.save_photo !== 'function' || w.save_photo[WRAPPER_PROPERTY]) return;
     var originalSave = w.save_photo;
@@ -1033,6 +1193,7 @@
   video.addEventListener('playing', handleStream);
   video.addEventListener('loadedmetadata', handleStream);
   w.addEventListener('online', resumePending);
+  installPreviewWrapper();
   installSaveWrapper();
   resumePending();
   if (video.srcObject && video.readyState >= 2) handleStream();
