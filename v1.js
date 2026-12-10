@@ -18,7 +18,7 @@
  *          finalizationTimeoutMs: 2000,
  *          storageTimeoutMs: 4000,
  *          maxRecordingMs: 15000,
- *          maxVideoBytes: 15000000,
+ *          maxVideoBytes: 25000000,
  *          uploadTimeoutMs: 30000,
  *          outboxTtlMs: 86400000
  *        };
@@ -60,7 +60,7 @@
     finalizationTimeoutMs: 2000,
     storageTimeoutMs: 4000,
     maxRecordingMs: 15000,
-    maxVideoBytes: 15000000,
+    maxVideoBytes: 25000000,
     uploadTimeoutMs: 30000,
     outboxTtlMs: 86400000,
   };
@@ -209,7 +209,7 @@
         supplied.maxVideoBytes !== undefined
           ? supplied.maxVideoBytes
           : DEFAULT_CONFIG.maxVideoBytes,
-        15000000,
+        25000000,
       ),
       uploadTimeoutMs: normalizeTimeout(
         supplied.uploadTimeoutMs !== undefined
@@ -257,6 +257,7 @@
   var uploadsQueued = Object.create(null);
   var uploadQueue = Promise.resolve();
   var recordingSession = null;
+  var streamPreparations = new WeakMap();
   var saveInProgress = false;
   var resumeRunning = false;
   var resumeQueued = false;
@@ -809,11 +810,8 @@
     session.durationTimer = null;
   }
 
-  function startRecording() {
-    if (!selectedMimeType || recordingSession) return;
-    var webcam = window.Webcam;
-    var stream = webcam && webcam.stream;
-    if (!stream) return;
+  function startRecordingWithStream(stream) {
+    if (!selectedMimeType || recordingSession || !stream) return;
 
     var session = {
       recorder: null,
@@ -827,7 +825,8 @@
     };
     var candidate;
     try {
-      // Reuse the page's stream verbatim: no getUserMedia or constraint changes.
+      // Reuse the same camera stream after its one-time track preparation;
+      // the module never calls getUserMedia or changes Webcam's photo settings.
       candidate = new window.MediaRecorder(stream, { mimeType: selectedMimeType });
       session.recorder = candidate;
       recordingSession = session;
@@ -894,6 +893,134 @@
       }
       if (recordingSession === session) recordingSession = null;
     }
+  }
+
+  function finitePositive(value) {
+    return typeof value === 'number' && isFinite(value) && value > 0;
+  }
+
+  function nativeFourThreeTarget(capabilities) {
+    var maxWidth = capabilities && capabilities.width && capabilities.width.max;
+    var maxHeight = capabilities && capabilities.height && capabilities.height.max;
+    if (!finitePositive(maxWidth) || !finitePositive(maxHeight)) return null;
+    // Bound both dimensions by the advertised native maxima while retaining
+    // the photo flow's 4:3 shape. For a 1920x1080 capability range this yields
+    // a 1440x1080 target rather than a 16:9 request.
+    var width = Math.min(maxWidth, maxHeight * 4 / 3);
+    return {
+      width: Math.round(width),
+      height: Math.round(width * 3 / 4),
+    };
+  }
+
+  function isFourThreeSettings(settings) {
+    if (!settings || !finitePositive(settings.width) || !finitePositive(settings.height)) return false;
+    return Math.abs(settings.width / settings.height - 4 / 3) <= 0.01;
+  }
+
+  function restoreTrackSettings(track, settings) {
+    if (!settings) return Promise.resolve(null);
+    var previous = {};
+    if (finitePositive(settings.width)) previous.width = { exact: settings.width };
+    if (finitePositive(settings.height)) previous.height = { exact: settings.height };
+    var aspectRatio = finitePositive(settings.aspectRatio)
+      ? settings.aspectRatio
+      : (isFourThreeSettings(settings) ? settings.width / settings.height : null);
+    if (finitePositive(aspectRatio)) previous.aspectRatio = { exact: aspectRatio };
+    if (finitePositive(settings.frameRate)) previous.frameRate = { exact: settings.frameRate };
+    try {
+      return Promise.resolve(track.applyConstraints(previous)).catch(function () { return null; });
+    } catch (error) {
+      return Promise.resolve(null);
+    }
+  }
+
+  function prepareTrack(track) {
+    var capabilities;
+    var previous;
+    try {
+      capabilities = track.getCapabilities();
+      previous = track.getSettings();
+    } catch (error) {
+      return Promise.resolve(null);
+    }
+    var target = nativeFourThreeTarget(capabilities);
+    if (!target) return Promise.resolve(null);
+    var requested = {
+      width: { ideal: target.width },
+      height: { ideal: target.height },
+      aspectRatio: { exact: 4 / 3 },
+      frameRate: { ideal: 30 },
+    };
+    var applied;
+    try {
+      applied = track.applyConstraints(requested);
+    } catch (error) {
+      return Promise.resolve(null);
+    }
+    return Promise.resolve(applied).then(function () {
+      var actual;
+      try {
+        actual = track.getSettings();
+      } catch (error) {
+        // The track may already have changed: a settings-read failure must
+        // still trigger the same best-effort restoration as a non-4:3 result.
+        return restoreTrackSettings(track, previous);
+      }
+      if (isFourThreeSettings(actual)) return null;
+      // Attempt to restore the known-working photo track before recording.
+      // A rejected restoration is swallowed so local photo/save behavior can
+      // continue; real-hardware verification remains required for this path.
+      return restoreTrackSettings(track, previous);
+    }).catch(function () { return null; });
+  }
+
+  function preparationForStream(stream) {
+    var cached = streamPreparations.get(stream);
+    if (cached) return cached;
+    var track;
+    try {
+      if (typeof stream.getVideoTracks !== 'function') return null;
+      var tracks = stream.getVideoTracks();
+      track = tracks && tracks[0];
+    } catch (error) {
+      return null;
+    }
+    if (!track || typeof track.getCapabilities !== 'function' ||
+        typeof track.getSettings !== 'function' || typeof track.applyConstraints !== 'function') {
+      return null;
+    }
+    var preparation = { pending: true, queued: false, promise: null };
+    streamPreparations.set(stream, preparation);
+    preparation.promise = prepareTrack(track).then(function () {
+      preparation.pending = false;
+    }, function () {
+      preparation.pending = false;
+    });
+    return preparation;
+  }
+
+  function startRecording() {
+    if (!selectedMimeType || recordingSession) return;
+    var webcam = window.Webcam;
+    var stream = webcam && webcam.stream;
+    if (!stream) return;
+    var preparation = preparationForStream(stream);
+    if (!preparation) {
+      startRecordingWithStream(stream);
+      return;
+    }
+    if (preparation.pending) {
+      if (!preparation.queued) {
+        preparation.queued = true;
+        preparation.promise.then(function () {
+          preparation.queued = false;
+          startRecording();
+        });
+      }
+      return;
+    }
+    startRecordingWithStream(stream);
   }
 
   function finalizeRecording(session) {
